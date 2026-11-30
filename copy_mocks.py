@@ -5,7 +5,8 @@ IR mock backfill: copy each mock's IS recording into Interview-Success/Internal-
   python3 -u copy_mocks.py copy_plan.csv                     # DRY RUN (default): checks only, writes nothing to S3
   python3 -u copy_mocks.py copy_plan.csv --links --only O25  # make ONE missing IR shortlink, open it to test
   python3 -u copy_mocks.py copy_plan.csv --links             # make the rest (safe before the SF load)
-  python3 -u copy_mocks.py copy_plan.csv --run --sf-loaded   # real copy; only after the Salesforce load is done
+  python3 -u copy_mocks.py copy_plan.csv --run --only N19    # real copy of ONE mock (test)
+  python3 -u copy_mocks.py copy_plan.csv --run               # real copy of the rest (re-runs skip what is done)
 
 Dry run checks every row and writes copy_check.csv:
   OK              safe to copy
@@ -160,8 +161,8 @@ def main():
             w = csv.DictWriter(fh, fieldnames=["mock_key", "side", "url", "mp4_key"]); w.writeheader(); w.writerows(links)
         print(f"\nIR shortlinks made: {sum(1 for l in links if l['url'])} of {len(links)} -> ir_links.csv")
         return
-    if run and "--sf-loaded" not in sys.argv:
-        sys.exit("Real run needs --sf-loaded: the Salesforce Sessions must exist first, or the linker has nowhere to put the links.")
+    only_run = sys.argv[sys.argv.index("--only") + 1] if (run and "--only" in sys.argv) else None
+    if only_run: plan = [r for r in plan if r["mock_key"] == only_run]
     print("MODE:", "REAL RUN" if run else "DRY RUN (nothing is written to S3)", flush=True)
 
     folders, sl_keys = index_bucket()
@@ -216,6 +217,8 @@ def main():
                             b1, b2 = win(participants(p), None)
                             if a1 and b1 and min(a2, b2) > max(a1, b1):
                                 clash.append(p)
+                    if r.get("released") == "yes":
+                        clash = []          # checked in Salesforce: the same-time session is not an actual interview
                     if clash:
                         res["check"] = "HOLD_CLASH"; res["detail"] = " | ".join(clash[:3])
                     elif others:
@@ -248,10 +251,9 @@ def main():
                     nk = res["target"] + k[len(res["source"]):]
                     s3.copy({"Bucket": BUCKET, "Key": k}, BUCKET, nk)
                     log.append({"mock_key": res["mock_key"], "from": k, "to": nk})
-                print(f"  copied {res['mock_key']}: {len(keys)} files", flush=True)
-                if res["check"] == "OK_OWN_LINK":
-                    url, _ = make_shortlink(res["target"], "Interview-Success")
-                    own.append({"mock_key": res["mock_key"], "side": "IS", "url": url})
+                url, _ = make_shortlink(res["target"], "Interview-Success")
+                own.append({"mock_key": res["mock_key"], "side": "IS", "url": url, "folder": res["target"]})
+                print(f"  copied {res['mock_key']}: {len(keys)} files -> {url}", flush=True)
             elif res["check"] == "ZOOM_FOUND":
                 tok = zoom_token()
                 files = sorted(res["_zoom"]["files"], key=lambda f: f.get("file_type") == "MP4")   # mp4 last
@@ -262,14 +264,22 @@ def main():
                     with urllib.request.urlopen(req, timeout=600) as resp:
                         s3.upload_fileobj(resp, BUCKET, nk)
                     log.append({"mock_key": res["mock_key"], "from": "zoom:" + ft, "to": nk})
-                print(f"  pulled {res['mock_key']} from Zoom: {len(files)} files", flush=True)
-        with open("copy_log.csv", "w", newline="") as fh:
-            w = csv.DictWriter(fh, fieldnames=["mock_key", "from", "to"]); w.writeheader(); w.writerows(log)
+                url, _ = make_shortlink(res["target"], "Interview-Success")
+                own.append({"mock_key": res["mock_key"], "side": "IS", "url": url, "folder": res["target"]})
+                print(f"  pulled {res['mock_key']} from Zoom: {len(files)} files -> {url}", flush=True)
+        new_log = not os.path.exists("copy_log.csv")
+        with open("copy_log.csv", "a", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=["mock_key", "from", "to"])
+            if new_log: w.writeheader()
+            w.writerows(log)
         print(f"copied/pulled {len(log)} objects -> copy_log.csv")
         if own:
-            with open("is_own_links.csv", "w", newline="") as fh:
-                w = csv.DictWriter(fh, fieldnames=["mock_key", "side", "url"]); w.writeheader(); w.writerows(own)
-            print(f"own IS shortlinks: {len(own)} -> is_own_links.csv")
+            new = not os.path.exists("is_links.csv")
+            with open("is_links.csv", "a", newline="") as fh:
+                w = csv.DictWriter(fh, fieldnames=["mock_key", "side", "url", "folder"])
+                if new: w.writeheader()
+                w.writerows(own)
+            print(f"IS shortlinks made: {len(own)} -> is_links.csv")
 
     for res in out: res.pop("_zoom", None)
     with open("copy_check.csv", "w", newline="") as fh:
