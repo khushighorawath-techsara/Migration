@@ -314,6 +314,15 @@ def decide(r, in_sf, sf_mid, sf_link, link_sid, link_mid,
                 f"-- correction not in place")
     if other_new:
         return "HOLD_CLAIMED_ELSEWHERE", "new id also on Interview " + ", ".join(other_new)
+    # Checked BEFORE the recording checks on purpose. A link pointing at a third
+    # meeting is the most dangerous state there is -- the record shows a playable
+    # recording of the wrong call -- and it must not be masked by "no recording
+    # under the new id", which is a milder finding about a different question.
+    if sf_link and link_mid and link_mid not in (r["new_mid"], r["old_mid"]):
+        return ("HOLD_LINK_FOREIGN",
+                f"link points at {link_mid}, which is neither the old ({r['old_mid']}) nor the "
+                f"new ({r['new_mid']}) id (shortlink {link_sid}) -- the record is showing some "
+                f"other meeting; investigate before touching")
     if not new_keys and not old_keys:
         return ("NO_RECORDING_ANYWHERE",
                 "nothing in S3 under either id -- check Zoom cloud, may never have recorded")
@@ -335,10 +344,6 @@ def decide(r, in_sf, sf_mid, sf_link, link_sid, link_mid,
         return ("FIX_LINK_WRONG",
                 f"link points at OLD id {r['old_mid']} (shortlink {link_sid}) "
                 f"-- plays the wrong interview; replace with {sl_pick}")
-    if link_mid:
-        return ("HOLD_LINK_FOREIGN",
-                f"link points at {link_mid}, which is neither the old nor the new id "
-                f"(shortlink {link_sid}) -- investigate before touching")
     return ("HOLD_LINK_UNRESOLVED",
             f"link present but its shortlink {link_sid or '(none parsed)'} is not in the "
             f"index -- cannot tell what it points at")
