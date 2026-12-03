@@ -43,6 +43,14 @@ def why(e):
 try:
     raw = boto3.client("secretsmanager", region_name=a.region).get_secret_value(SecretId=a.secret)["SecretString"]
     info = json.loads(raw)
+    if "private_key" not in info:   # key stored nested under another field
+        for k, v in list(info.items()):
+            try:
+                inner = json.loads(v) if isinstance(v, str) else v
+                if isinstance(inner, dict) and "private_key" in inner:
+                    print(f"   (key found inside field '{k}'; other fields: {[x for x in info if x != k]})"); info = inner; break
+            except Exception:
+                pass
     report("1 secret readable", True, f"type={info.get('type')} project={info.get('project_id')} "
            f"client_email={info.get('client_email')} client_id={info.get('client_id')}")
 except Exception as e:
@@ -104,6 +112,19 @@ for scope in ("https://www.googleapis.com/auth/drive.readonly", "https://www.goo
         break
     except Exception as e:
         report(f"4a drive list ({scope.rsplit('/',1)[1]})", False, why(e))
+
+# 4n. Drive as the service account itself (no impersonation): docs shared directly with it
+try:
+    drv0 = build("drive", "v3", credentials=creds(["https://www.googleapis.com/auth/drive.readonly"]), cache_discovery=False)
+    fl0 = drv0.files().list(q="mimeType='application/vnd.google-apps.document'", pageSize=5,
+                            fields="files(id,name,modifiedTime)", includeItemsFromAllDrives=True,
+                            supportsAllDrives=True).execute().get("files", [])
+    report("4n drive as service account itself", True, f"{len(fl0)}+ docs shared with the service account")
+    if fl0:
+        rv0 = drv0.revisions().list(fileId=fl0[0]["id"], fields="revisions(id,modifiedTime)", pageSize=200).execute().get("revisions", [])
+        report("4n doc version history (own access)", True, f"{len(rv0)} versions on one shared doc")
+except Exception as e:
+    report("4n drive as service account itself", False, why(e))
 
 # 5. Drive Activity API as the IS person: who edited what, when (history)
 try:
