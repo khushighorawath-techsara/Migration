@@ -180,8 +180,11 @@ def meeting_prefix(keys):
 
 # ----------------------------------------------------------- shortlink index
 
-def _sl_mid(key):
-    """(shortlink_id, meeting_id, prefix, default_key) for one shortlink JSON."""
+SL_INDEX_VERSION = 3  # bump when the cached fields change, so stale caches rebuild
+
+
+def _sl_read(key):
+    """One shortlink JSON -> (shortlink_id, record). None if unreadable."""
     try:
         body = s3.get_object(Bucket=BUCKET, Key=key)["Body"].read()
         p = json.loads(body)
@@ -191,12 +194,24 @@ def _sl_mid(key):
     pref = str(p.get("prefix") or "")
     dkey = str(p.get("default_key") or "")
     if not mid:
+        # fall back to the id embedded in the path
         for hay in (dkey, pref):
             m = list(MID_RE.finditer("/" + hay))
             if m:
                 mid = m[-1].group(1)
                 break
-    return (os.path.basename(key)[:-5], mid, pref, dkey)
+    return (os.path.basename(key)[:-5], {
+        "meeting_id": mid,
+        "prefix": pref,
+        "default_key": dkey,
+        "created_at": str(p.get("created_at") or ""),
+        "department": str(p.get("department") or ""),
+        # The download service validates default_key.startswith(prefix). Some
+        # shortlinks written before the type folder was added to the prefix
+        # builders fail that check. The service now derives the prefix at read
+        # time so these still resolve, but a mismatch is worth surfacing.
+        "prefix_ok": bool(dkey) and bool(pref) and dkey.startswith(pref),
+    })
 
 
 def build_shortlink_index(path, workers=32):
@@ -209,28 +224,77 @@ def build_shortlink_index(path, workers=32):
 
     by_mid = collections.defaultdict(list)
     by_sid = {}
-    done = 0
+    done = unread = 0
     with ThreadPoolExecutor(workers) as ex:
-        for res in ex.map(_sl_mid, keys):
+        for res in ex.map(_sl_read, keys):
             done += 1
             if done % 5000 == 0:
                 print(f"    ...{done:,}/{len(keys):,}", flush=True)
             if not res:
+                unread += 1
                 continue
-            sid, mid, pref, dkey = res
-            by_sid[sid] = {"meeting_id": mid, "prefix": pref, "default_key": dkey}
-            if mid:
-                by_mid[mid].append(sid)
-    data = {"by_mid": dict(by_mid), "by_sid": by_sid}
+            sid, rec = res
+            by_sid[sid] = rec
+            if rec["meeting_id"]:
+                by_mid[rec["meeting_id"]].append(sid)
+    if unread:
+        print(f"    {unread} shortlink file(s) could not be read")
+    data = {"v": SL_INDEX_VERSION, "by_mid": dict(by_mid), "by_sid": by_sid}
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(data, fh)
     return data
 
 
+def pick_shortlink(sids, by_sid, mid):
+    """Choose ONE shortlink for a meeting, deterministically.
+
+    A meeting can legitimately have several -- each is randomly generated and
+    each works -- so "whichever came first" is not good enough. Preference:
+
+      1. default_key sits under THIS meeting id          (not a neighbour's)
+      2. it is an MP4                                    (the recording itself)
+      3. it is not analysis-video.mp4                    (that is the annotated
+         render; every .mp4 upload re-triggers the linker, which is how the
+         annotated file ends up overwriting a recording URL)
+      4. newest created_at
+
+    Returns (sid, note) or ("", reason).
+    """
+    if not sids:
+        return "", "no shortlink for this meeting id"
+
+    def score(sid):
+        r = by_sid.get(sid, {})
+        dk = r.get("default_key", "")
+        return (
+            1 if f"/{mid}/" in ("/" + dk) else 0,
+            1 if dk.lower().endswith(".mp4") else 0,
+            0 if os.path.basename(dk).lower() == "analysis-video.mp4" else 1,
+            r.get("created_at", ""),
+        )
+
+    ranked = sorted(sids, key=score, reverse=True)
+    best = ranked[0]
+    r = by_sid.get(best, {})
+    dk = r.get("default_key", "")
+    notes = []
+    if f"/{mid}/" not in ("/" + dk):
+        notes.append("WARNING default_key is not under this meeting id")
+    if os.path.basename(dk).lower() == "analysis-video.mp4":
+        notes.append("WARNING points at the annotated analysis video")
+    if not dk.lower().endswith(".mp4"):
+        notes.append("not an mp4")
+    if not r.get("prefix_ok", True):
+        notes.append("prefix/default_key mismatch (resolves, but worth repairing)")
+    if len(sids) > 1:
+        notes.append(f"chosen from {len(sids)}")
+    return best, "; ".join(notes)
+
+
 # ----------------------------------------------------------- decision table
 
 def decide(r, in_sf, sf_mid, sf_link, link_sid, link_mid,
-           new_keys, old_keys, has_media_new, sl_new, other_new):
+           new_keys, old_keys, has_media_new, sl_pick, other_new):
     """One row -> (verdict, detail). Pure: no AWS, no Salesforce, so it is testable.
 
     Order matters. Every gate that could make a write unsafe is checked BEFORE
@@ -260,17 +324,17 @@ def decide(r, in_sf, sf_mid, sf_link, link_sid, link_mid,
     if not has_media_new:
         return ("HOLD_NO_MEDIA_UNDER_NEW",
                 f"{len(new_keys)} object(s) under new id but no MP4/M4A -- incomplete upload")
-    if not sl_new:
+    if not sl_pick:
         return ("NEED_SHORTLINK",
                 "recording present, no shortlink yet -- create with backfill, then re-audit")
     if link_mid and link_mid == r["new_mid"]:
         return "OK_ALREADY_CORRECT", "link already resolves to the new id"
     if not sf_link:
-        return "FIX_LINK_EMPTY", f"link empty; shortlink {sl_new[0]} ready"
+        return "FIX_LINK_EMPTY", f"link empty; shortlink {sl_pick} ready"
     if link_mid and link_mid == r["old_mid"]:
         return ("FIX_LINK_WRONG",
                 f"link points at OLD id {r['old_mid']} (shortlink {link_sid}) "
-                f"-- plays the wrong interview; replace with {sl_new[0]}")
+                f"-- plays the wrong interview; replace with {sl_pick}")
     if link_mid:
         return ("HOLD_LINK_FOREIGN",
                 f"link points at {link_mid}, which is neither the old nor the new id "
@@ -377,24 +441,30 @@ def main():
 
     # ---- shortlinks -------------------------------------------------------
     print("\n[3/4] shortlink index")
+    sl = None
     if os.path.exists(a.sl_index):
-        sl = json.load(open(a.sl_index, encoding="utf-8"))
-        print(f"    reusing {a.sl_index} ({len(sl['by_sid']):,} shortlinks)")
-    else:
+        try:
+            sl = json.load(open(a.sl_index, encoding="utf-8"))
+        except Exception:
+            sl = None
+        if sl and sl.get("v") != SL_INDEX_VERSION:
+            print(f"    {a.sl_index} is an older format (v{sl.get('v')}), rebuilding")
+            sl = None
+        elif sl:
+            print(f"    reusing {a.sl_index} ({len(sl['by_sid']):,} shortlinks)")
+    if sl is None:
         print(f"    building {a.sl_index}")
         sl = build_shortlink_index(a.sl_index, a.workers)
         print(f"    {len(sl['by_sid']):,} shortlinks indexed")
     sl_by_mid, sl_by_sid = sl["by_mid"], sl["by_sid"]
 
     for r in rows:
-        for sid in sl_by_mid.get(r["new_mid"], []):
+        sids = sl_by_mid.get(r["new_mid"], [])
+        if sids:
             with open("sample_shortlink.json", "w", encoding="utf-8") as fh:
-                json.dump({"shortlink_key": SHORTLINK_PREFIX + sid + ".json",
-                           **sl_by_sid[sid]}, fh, indent=2)
+                json.dump([{"shortlink_key": SHORTLINK_PREFIX + s + ".json", **sl_by_sid[s]}
+                           for s in sids], fh, indent=2)
             break
-        else:
-            continue
-        break
 
     # ---- verdicts ---------------------------------------------------------
     print("\n[4/4] verdicts")
@@ -412,6 +482,8 @@ def main():
 
         sl_new = sl_by_mid.get(r["new_mid"], [])
         sl_old = sl_by_mid.get(r["old_mid"], [])
+        sl_pick, sl_note = pick_shortlink(sl_new, sl_by_sid, r["new_mid"])
+        pick_rec = sl_by_sid.get(sl_pick, {})
 
         # another record claiming the ids (self excluded)
         other_new = [n for n in claim_iv.get(r["new_mid"], []) if n != r["name"]]
@@ -422,7 +494,9 @@ def main():
         has_media_new = any(f"/{d}/" in ("/" + k) for k in new_keys for d in MEDIA_DIRS)
 
         verdict, detail = decide(r, sf is not None, sf_mid, sf_link, link_sid, link_mid,
-                                 new_keys, old_keys, has_media_new, sl_new, other_new)
+                                 new_keys, old_keys, has_media_new, sl_pick, other_new)
+        if sl_note and verdict in ("FIX_LINK_EMPTY", "FIX_LINK_WRONG", "OK_ALREADY_CORRECT"):
+            detail += f" [{sl_note}]"
 
         out.append({
             **{k: r.get(k, "") for k in
@@ -439,7 +513,11 @@ def main():
             "s3_prefix_old": meeting_prefix(old_keys),
             "shortlinks_new": " ".join(sl_new),
             "shortlinks_old": " ".join(sl_old),
-            "expected_link": (base_url + "?id=" + sl_new[0]) if sl_new else "",
+            "shortlink_chosen": sl_pick,
+            "shortlink_note": sl_note,
+            "shortlink_default_key": pick_rec.get("default_key", ""),
+            "shortlink_prefix_ok": pick_rec.get("prefix_ok", ""),
+            "expected_link": (base_url + "?id=" + sl_pick) if sl_pick else "",
             "other_interview_on_new": " ".join(other_new),
             "other_interview_on_old": " ".join(other_old),
             "session_on_new": " ".join(sess_new),
@@ -466,6 +544,31 @@ def main():
     lines.append(f"\n  ready to write : {len(writeable)}  "
                  f"({sum(1 for o in writeable if o['verdict'] == 'FIX_LINK_EMPTY')} empty, "
                  f"{sum(1 for o in writeable if o['verdict'] == 'FIX_LINK_WRONG')} wrong)")
+
+    # shortlink quality on the rows we would actually write
+    hard = [o for o in writeable if "WARNING" in o["shortlink_note"]]
+    multi = [o for o in writeable if len(o["shortlinks_new"].split()) > 1]
+    badpfx = [o for o in writeable if o["shortlink_prefix_ok"] is False]
+    if hard or multi or badpfx:
+        lines.append("\n" + "-" * 72)
+        lines.append("SHORTLINK NOTES on the rows to be written")
+        lines.append("-" * 72)
+        if hard:
+            lines.append(f"  {len(hard)} row(s) whose chosen shortlink looks wrong -- READ THESE:")
+            for o in hard:
+                lines.append(f"    {o['name']:9s} {o['shortlink_chosen']}  {o['shortlink_note']}")
+                lines.append(f"              {o['shortlink_default_key']}")
+        if multi:
+            lines.append(f"  {len(multi)} row(s) had more than one shortlink; the newest mp4 under "
+                         f"the meeting id was chosen:")
+            for o in multi:
+                lines.append(f"    {o['name']:9s} chose {o['shortlink_chosen']} "
+                             f"from [{o['shortlinks_new']}]")
+        if badpfx:
+            lines.append(f"  {len(badpfx)} row(s) have the prefix/default_key mismatch. These still "
+                         f"resolve, because")
+            lines.append("    the download service derives the prefix at read time. No action, "
+                         "noted only.")
 
     for v in ("FIX_LINK_WRONG", "NEED_SHORTLINK", "HOLD_NO_REC_UNDER_NEW",
               "HOLD_NO_MEDIA_UNDER_NEW", "HOLD_SF_MISMATCH", "HOLD_CLAIMED_ELSEWHERE",
