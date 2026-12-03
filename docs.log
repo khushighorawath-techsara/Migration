@@ -1,0 +1,17 @@
+nohup: ignoring input
+285 mocks, 603 folders to scan
+  50/603
+  100/603
+  150/603
+  200/603
+  250/603
+  300/603
+  350/603
+  400/603
+  450/603
+  500/603
+  550/603
+  600/603
+
+Done. {'ONE_DOC': 30, 'NO_FOLDER': 36, 'NO_LINK': 218, 'MULTI_DOC': 1}
+Files: mock_docs_links.csv, mock_docs_summary.csv
