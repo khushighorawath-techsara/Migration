@@ -1,0 +1,21 @@
+
+========================================================================
+VERDICTS
+========================================================================
+    46  OK_ALREADY_CORRECT
+     4  NO_RECORDING_ANYWHERE
+
+  ready to write : 0  (0 empty, 0 wrong)
+
+------------------------------------------------------------------------
+NO_RECORDING_ANYWHERE  (4)
+------------------------------------------------------------------------
+  I-042155  93262892910  -> 92992284750   nothing in S3 under either id -- check Zoom cloud, may never have recorded
+  I-042147  95507457233  -> 93877923280   nothing in S3 under either id -- check Zoom cloud, may never have recorded
+  I-042145  97006519983  -> 93022845054   nothing in S3 under either id -- check Zoom cloud, may never have recorded
+  I-042116  97527787941  -> 95259016592   nothing in S3 under either id -- check Zoom cloud, may never have recorded
+
+========================================================================
+CSV: mid_audit.csv   schema sample: sample_shortlink.json
+Nothing was changed. Review, then run fix_mid_links.py.
+========================================================================
