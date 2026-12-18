@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""
+Re-runs the Velocity interview lane for every record whose Zoom_Meeting_Id__c was corrected.
+
+DRY RUN BY DEFAULT: prints the payloads and changes nothing. --execute invokes the Lambda.
+
+WHY THIS EXISTS
+  Correcting the meeting id does nothing on its own. The score only appears once the
+  interview lane re-reads that folder's analysis manifest and posts to Salesforce. One
+  payload per corrected record, read straight from mid_id_manifest.json so the folder
+  comes from what was actually written, not from a log.
+
+WHAT IT CHECKS BEFORE EACH CALL
+  * the folder has analysis/_manifest.json -- without it the lane has nothing to post, so
+    the row is skipped and named rather than invoked and silently wasted
+  * the response body is parsed, not just the HTTP envelope: `aws lambda invoke` returns
+    StatusCode 200 even when the function itself returns 400 MEETING_MISMATCH, so the
+    inner statusCode is what decides pass or fail here
+
+USAGE (s3-migration-runner EC2, as ec2-user, in ~/Migration, venv active)
+  export AWS_DEFAULT_REGION=us-east-1
+  aws lambda list-functions --query "Functions[?contains(FunctionName,'velocity')].FunctionName" --output text
+
+  python3 -u velocity_rerun.py                                   # print payloads only
+  python3 -u velocity_rerun.py --function <name> --only I-041782 --execute
+  python3 -u velocity_rerun.py --function <name> --execute
+
+If the role cannot invoke Lambda, the dry run still prints every payload ready to paste as
+a console test event, one per record.
+"""
+
+import argparse
+import collections
+import json
+import os
+import sys
+import time
+
+os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
+import boto3
+
+BUCKET = "zoom-automation-bucket"
+MANIFEST = "mid_id_manifest.json"
+RESULTS = "velocity_rerun_results.json"
+
+
+def payload_for(prefix):
+    return {"direct": True, "lane": "interview", "dry_run": False,
+            "bucket": BUCKET, "key": prefix + "analysis/_manifest.json"}
+
+
+def inner_status(raw):
+    """The lane's own status, not the invoke envelope. Returns (code, text)."""
+    try:
+        body = json.loads(raw)
+    except Exception:
+        return None, raw[:300]
+    if isinstance(body, dict):
+        code = body.get("statusCode", body.get("status"))
+        inner = body.get("body")
+        if isinstance(inner, str):
+            try:
+                inner = json.loads(inner)
+            except Exception:
+                pass
+        return code, json.dumps(inner if inner is not None else body)[:300]
+    return None, str(body)[:300]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--manifest", default=MANIFEST)
+    ap.add_argument("--keys", default="allkeys.txt")
+    ap.add_argument("--function", default="", help="the Velocity lane's Lambda name")
+    ap.add_argument("--execute", action="store_true")
+    ap.add_argument("--only", default="")
+    ap.add_argument("--limit", type=int, default=0)
+    a = ap.parse_args()
+
+    man = json.load(open(a.manifest, encoding="utf-8"))["written"]
+    rows = [{"iid": k, **v} for k, v in man.items() if v.get("prefix")]
+    rows.sort(key=lambda r: r["name"])
+    if a.only:
+        rows = [r for r in rows if r["name"] == a.only]
+
+    keys = set()
+    if os.path.exists(a.keys):
+        keys = set(open(a.keys, encoding="utf-8").read().splitlines())
+
+    print(f"\n=== Velocity re-run {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} ===")
+    print(f"manifest : {a.manifest}  ({len(rows)} corrected record(s))")
+    print(f"flags    : execute={a.execute} function={a.function or '(none)'}"
+          f"{' only=' + a.only if a.only else ''} limit={a.limit or 'none'}\n")
+
+    todo, skipped = [], []
+    for r in rows:
+        if keys and (r["prefix"] + "analysis/_manifest.json") not in keys:
+            skipped.append(r["name"])
+        else:
+            todo.append(r)
+    if skipped:
+        print(f"  skip {len(skipped)}  no analysis/_manifest.json -- the lane would have "
+              f"nothing to post")
+        print(f"        {' '.join(skipped)}")
+        print("        their ids are corrected; the score waits on the analysis running\n")
+    if a.limit:
+        todo = todo[: a.limit]
+    print(f"  to run : {len(todo)}\n")
+    if not todo:
+        print("Nothing to do.")
+        return
+
+    if not a.execute:
+        for r in todo:
+            print(f"--- {r['name']}  (meeting {r['new']})")
+            print(json.dumps(payload_for(r["prefix"])))
+        print(f"\nDRY RUN -- {len(todo)} payload(s) above, nothing invoked.")
+        print("Paste one as a console test event, or re-run with --function <name> --execute.")
+        return
+
+    if not a.function:
+        print("--execute needs --function. Find it with:")
+        print("  aws lambda list-functions "
+              "--query \"Functions[?contains(FunctionName,'velocity')].FunctionName\" --output text")
+        sys.exit(1)
+
+    lam = boto3.client("lambda")
+    out, counts = [], collections.Counter()
+    for i, r in enumerate(todo, 1):
+        pl = payload_for(r["prefix"])
+        print(f"[{i}/{len(todo)}] {r['name']}  meeting {r['new']}")
+        try:
+            resp = lam.invoke(FunctionName=a.function, InvocationType="RequestResponse",
+                              Payload=json.dumps(pl).encode())
+        except Exception as e:
+            name = e.__class__.__name__
+            print(f"            INVOKE FAILED  {name}: {str(e)[:200]}")
+            if "AccessDenied" in str(e) or "AccessDenied" in name:
+                print("            this role cannot invoke Lambda -- re-run without --execute")
+                print("            and paste the payloads as console test events instead")
+                sys.exit(1)
+            counts["invoke_failed"] += 1
+            out.append({**pl, "name": r["name"], "result": f"{name}: {e}"})
+            continue
+
+        raw = resp["Payload"].read().decode("utf-8", "replace")
+        ferr = resp.get("FunctionError")
+        code, text = inner_status(raw)
+        ok = (code in (200, 201)) and not ferr
+        counts["ok" if ok else "not_ok"] += 1
+        print(f"            {'OK  ' if ok else 'FAIL'} status={code} {text[:180]}")
+        if ferr:
+            print(f"            FunctionError: {ferr}")
+        out.append({"name": r["name"], "meeting": r["new"], "key": pl["key"],
+                    "status": code, "response": text, "function_error": ferr})
+
+    with open(RESULTS, "w", encoding="utf-8") as fh:
+        json.dump(out, fh, indent=2)
+
+    print("\n" + "=" * 76)
+    for k, v in counts.most_common():
+        print(f"  {v:4d}  {k}")
+    print(f"\n  results: {RESULTS}")
+    if counts["not_ok"]:
+        print("\n  A non-200 here is the lane refusing, not the id being wrong. Check the")
+        print("  response text: MEETING_MISMATCH means Salesforce still disagrees with the")
+        print("  recording, anything else is a lane-side problem.")
+    print("=" * 76)
+
+
+if __name__ == "__main__":
+    main()
