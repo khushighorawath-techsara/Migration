@@ -248,6 +248,47 @@ def tokens(s):
     return [t for t in re.split(r"[^A-Za-z0-9]+", s or "") if len(t) > 1]
 
 
+_SL_CACHE = {}
+
+
+def resolve_shortlink(sid):
+    """shortlink id -> its stored record, or {}. One small S3 read, cached.
+
+    The link already on the record is independent evidence of which recording belongs to
+    this interview, and it is the only evidence that survives a reassignment: the folder
+    match keys on the support person, but the shortlink was written at upload time and
+    names the meeting outright.
+    """
+    if not sid:
+        return {}
+    if sid in _SL_CACHE:
+        return _SL_CACHE[sid]
+    try:
+        body = boto3.client("s3").get_object(
+            Bucket=BUCKET, Key=f"shortlinks/{sid}.json")["Body"].read()
+        rec = json.loads(body)
+    except Exception:
+        rec = {}
+    _SL_CACHE[sid] = rec
+    return rec
+
+
+def agrees_with_record(sl, cand, comp, date):
+    """Does a shortlink's own metadata describe THIS interview? Host is deliberately not
+    compared -- a host difference is the thing we are trying to see past."""
+    if not sl:
+        return False
+    key = (sl.get("default_key") or "") + " " + (sl.get("prefix") or "")
+    if date and f"/{date}/" not in ("/" + key):
+        return False
+    for t in tokens(cand):
+        if t.lower() not in key.lower():
+            return False
+    if comp and not any(t.lower() in key.lower() for t in tokens(comp)):
+        return False
+    return True
+
+
 def hits_for(by_date, date, host, cand, comp):
     toks = tokens(host) + tokens(cand) + tokens(comp)
     return [(p, m) for (p, m) in by_date.get(date, [])
@@ -429,6 +470,38 @@ def main():
     for x in rows:
         p, m, how, note = find_folder(by_date, x["date"], x["support"],
                                       x["candidate"], x["company"], x["round"])
+
+        # Resolve the link already on the record. Every folder fallback above keeps the
+        # support person, so a reassignment defeats all of them -- but the shortlink was
+        # written at upload time and names the meeting directly.
+        sid = ""
+        mm = SL_ID_RE.search(x["sf_link"])
+        if mm:
+            sid = mm.group(1)
+        sl = resolve_shortlink(sid)
+        link_mid = str(sl.get("meeting_id") or sl.get("meeting_id_raw") or "")
+        link_key = sl.get("default_key") or ""
+        x["link_shortlink"] = sid
+        x["link_mid"] = link_mid
+        x["link_prefix"] = ""
+        if link_mid and link_key:
+            km = list(MID_RE.finditer("/" + link_key))
+            if km:
+                x["link_prefix"] = link_key[:km[-1].end() - 1]
+
+        if not m and link_mid and agrees_with_record(sl, x["candidate"], x["company"], x["date"]):
+            m, p = link_mid, x["link_prefix"]
+            how = "shortlink on the record (folder match failed)"
+            hostt = tokens(x["support"])
+            if hostt and not all(t.lower() in p.lower() for t in hostt):
+                note = (f"the recording was hosted by someone other than the support person "
+                        f"on the record ({x['support']})")
+
+        x["host_matches"] = ""
+        if p and x["support"]:
+            x["host_matches"] = ("yes" if all(t.lower() in p.lower()
+                                              for t in tokens(x["support"])) else "NO")
+
         found_cache[x["interview_id"]] = (p, m, how, note)
         if m:
             probe.append(m)
@@ -448,6 +521,9 @@ def main():
             verdict, detail = "HOLD_CLAIM_CHECK_FAILED", "could not confirm the id is unclaimed"
         else:
             verdict, detail = classify(x, m, p, note, by_mid, claimed_by)
+        if x.get("host_matches") == "NO" and not detail.endswith(")"):
+            detail += (f" [recording hosted by someone other than {x['support']} "
+                       f"-- the support person on the record may be wrong too]")
         out.append({**x,
                     "found_mid": m, "found_prefix": p, "match_basis": how,
                     "sf_id_has_folder": "yes" if x["sf_mid"] in by_mid else "no",
