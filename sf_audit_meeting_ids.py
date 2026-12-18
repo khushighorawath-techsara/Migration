@@ -84,41 +84,80 @@ def http(url, data=None, headers=None, method=None, timeout=60):
         return e.code, e.read().decode("utf-8", "replace")[:600]
 
 
-def login(secret="sf/jwt/credentials"):
-    """Handles both secret shapes this org uses: client-credentials and JWT bearer."""
-    raw = boto3.client("secretsmanager").get_secret_value(SecretId=secret)["SecretString"]
-    s = json.loads(raw)
-    get = lambda *ks: next((s[k] for k in ks if s.get(k)), None)
+def parse_secret(s):
+    """Secret dict -> (mode, creds). Pure, so it can be tested without AWS or Salesforce.
 
-    if get("client_secret") and get("token_url"):
+    Field names vary between the secrets in this account: this org's `sf/jwt/credentials`
+    uses UPPERCASE names with the key base64-encoded (PRIVATE_KEY_B64, SF_CLIENT_ID,
+    SF_USERNAME, SF_LOGIN_URL), while other scripts assumed lowercase plain-PEM names.
+    Lookup is therefore case-insensitive and accepts either, and never returns key material
+    in anything it prints.
+    """
+    low = {k.lower(): v for k, v in s.items()}
+    get = lambda *ks: next((low[k] for k in ks if low.get(k)), None)
+
+    if get("client_secret", "sf_client_secret") and get("token_url", "sf_token_url"):
+        return "client_credentials", {
+            "token_url": get("token_url", "sf_token_url"),
+            "client_id": get("client_id", "sf_client_id", "consumer_key", "consumerkey"),
+            "client_secret": get("client_secret", "sf_client_secret"),
+        }
+
+    pem = get("private_key", "privatekey", "key", "sf_private_key")
+    if not pem:
+        enc = get("private_key_b64", "privatekeyb64", "sf_private_key_b64", "key_b64")
+        if enc:
+            try:
+                pem = base64.b64decode(enc).decode()
+            except Exception as e:
+                return "error", {"why": f"PRIVATE_KEY_B64 is not valid base64: {e}"}
+
+    client_id = get("client_id", "sf_client_id", "consumer_key", "consumerkey", "clientid")
+    username = get("username", "sf_username", "user", "sf_user")
+    aud = (get("audience", "login_url", "sf_login_url", "loginurl", "auth_url")
+           or "https://login.salesforce.com").split("/services")[0].rstrip("/")
+
+    if pem and client_id and username:
+        return "jwt", {"pem": pem, "client_id": client_id, "username": username, "aud": aud}
+
+    want = [n for n, v in (("a private key", pem), ("a client id", client_id),
+                           ("a username", username)) if not v]
+    return "error", {"why": "secret has no client-credentials pair and is missing "
+                            + ", ".join(want) + f". Field names only: {sorted(s)}"}
+
+
+def login(secret="sf/jwt/credentials"):
+    """Handles both secret shapes this account uses: client-credentials and JWT bearer."""
+    raw = boto3.client("secretsmanager").get_secret_value(SecretId=secret)["SecretString"]
+    mode, c = parse_secret(json.loads(raw))
+
+    if mode == "error":
+        sys.exit(f"Cannot read {secret}: {c['why']}")
+
+    if mode == "client_credentials":
         form = urllib.parse.urlencode({
             "grant_type": "client_credentials",
-            "client_id": get("client_id"), "client_secret": get("client_secret")}).encode()
-        st, tok = http(get("token_url"), form,
+            "client_id": c["client_id"], "client_secret": c["client_secret"]}).encode()
+        st, tok = http(c["token_url"], form,
                        {"Content-Type": "application/x-www-form-urlencoded"})
-    elif get("private_key", "privateKey", "key"):
+    else:
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography.hazmat.primitives.asymmetric import padding
         b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=")
-        aud = (get("audience", "login_url", "loginUrl", "auth_url")
-               or "https://login.salesforce.com").split("/services")[0].rstrip("/")
-        claims = {"iss": get("client_id", "consumer_key", "consumerKey", "clientId"),
-                  "sub": get("username", "user", "sf_username"),
-                  "aud": aud, "exp": int(time.time()) + 180}
+        claims = {"iss": c["client_id"], "sub": c["username"], "aud": c["aud"],
+                  "exp": int(time.time()) + 180}
         msg = b64(json.dumps({"alg": "RS256"}).encode()) + b"." + b64(json.dumps(claims).encode())
         pk = serialization.load_pem_private_key(
-            get("private_key", "privateKey", "key").replace("\\n", "\n").encode(), None)
+            c["pem"].replace("\\n", "\n").encode(), None)
         assertion = msg + b"." + b64(pk.sign(msg, padding.PKCS1v15(), hashes.SHA256()))
         form = urllib.parse.urlencode({
             "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
             "assertion": assertion.decode()}).encode()
-        st, tok = http(aud + "/services/oauth2/token", form,
+        st, tok = http(c["aud"] + "/services/oauth2/token", form,
                        {"Content-Type": "application/x-www-form-urlencoded"})
-    else:
-        sys.exit(f"Unknown secret format. Field names only: {sorted(s)}")
 
     if st != 200:
-        sys.exit(f"Login failed ({st}): {tok}")
+        sys.exit(f"Login failed ({st}) using {mode}: {tok}")
     return tok["instance_url"].rstrip("/"), {
         "Authorization": f"Bearer {tok['access_token']}", "Content-Type": "application/json"}
 
