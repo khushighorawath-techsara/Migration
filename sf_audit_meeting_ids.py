@@ -61,6 +61,7 @@ import boto3
 BUCKET = "zoom-automation-bucket"
 MID_RE = re.compile(r"/(\d{9,11})/")
 DATE_RE = re.compile(r"/(\d{4}-\d{2}-\d{2})/")
+SL_ID_RE = re.compile(r"[?&]id=([A-Za-z0-9_-]+)")   # the ?id= of a download link
 SCOPE_PREFIX = "Interview-Success/"
 SCOPE_EXCLUDE = "Interview-Success/Internal-Interview/"
 
