@@ -19,7 +19,7 @@ import os
 import sys
 import urllib.parse
 
-from sf_audit_meeting_ids import login, api_version, http, soql_in
+from sf_audit_meeting_ids import login, api_version, soql, soql_in
 
 MANIFEST = "mid_id_manifest.json"
 BACKUP_DIR = "backups"
@@ -68,19 +68,37 @@ def main():
 
     ids = list(written.keys())
 
-    # Pull the live state of every record, with the fields we might have disturbed.
-    fields = ["Id", "Name", INTENDED, "Date_of_Interview__c", "Status__c",
-              "Interview_Recording_Link__c", "LastModifiedDate"]
-    live = {}
-    for chunk in [ids[i:i + 200] for i in range(0, len(ids), 200)]:
-        q = (f"SELECT {', '.join(fields)} FROM Interview__c "
-             f"WHERE Id IN ({soql_in(chunk)})")
-        st, res = http(f"{inst}/services/data/{ver}/query?q={urllib.parse.quote(q)}",
-                       headers=H)
-        if st != 200:
-            sys.exit(f"query failed ({st}): {str(res)[:300]}")
-        for r in res["records"]:
-            live[r["Id"]] = r
+    # Which fields to compare: take them from the backups themselves. Those keys were
+    # read off the real records, so they are guaranteed to exist and be queryable --
+    # unlike any field name guessed from prose.
+    backups = {}
+    for sfid, row in written.items():
+        bak, path = load_backup(sfid, row.get("name", sfid))
+        if bak is not None:
+            backups[sfid] = bak
+
+    fields = ["Id", "Name", INTENDED, "LastModifiedDate"]
+    for bak in backups.values():
+        for f, v in bak.items():
+            if f != "attributes" and scalar(v) and f not in fields:
+                fields.append(f)
+
+    print(f"comparing {len(fields)} field(s) taken from the backups: "
+          f"{', '.join(fields)}\n")
+
+    # soql_in(inst, H, ver, obj, fields, field, values) -> (records, error). It chunks
+    # internally and returns the error rather than raising, so a bad field name can be
+    # retried with the minimal set instead of killing the run.
+    live_rows, err = soql_in(inst, H, ver, "Interview__c", fields, "Id", ids)
+    if err:
+        print(f"full field list rejected ({str(err)[:160]})")
+        fields = ["Id", "Name", INTENDED, "LastModifiedDate"]
+        print(f"retrying with: {', '.join(fields)}")
+        live_rows, err = soql_in(inst, H, ver, "Interview__c", fields, "Id", ids)
+        if err:
+            sys.exit(f"query failed: {str(err)[:300]}")
+    live = {r["Id"]: r for r in live_rows}
+    print(f"read back {len(live)}/{len(ids)} records\n")
 
     missing_backup = []
     diffs = {}          # sfid -> list of (field, before, after)
@@ -93,7 +111,7 @@ def main():
             diffs[sfid] = [("<record>", "present", "NOT RETURNED BY QUERY")]
             continue
 
-        bak, path = load_backup(sfid, name)
+        bak = backups.get(sfid)
         if bak is None:
             missing_backup.append(name)
             # we can still check the intended field against the manifest
@@ -123,39 +141,47 @@ def main():
               f"{' ...' if len(missing_backup) > 8 else ''}")
         print("  (checked against the manifest instead)")
 
-    print("\nFields that differ from the pre-PATCH backup:")
-    only_intended = True
-    for sfid, found in sorted(diffs.items(), key=lambda kv: written[kv[0]].get("name", "")):
-        name = written[sfid].get("name", sfid)
-        others = [f for f, _, _ in found if f not in (INTENDED, "LastModifiedDate")]
-        if others:
-            only_intended = False
-        print(f"  {name}")
-        for f, before, after in found:
-            flag = "" if f in (INTENDED, "LastModifiedDate") else "   <-- UNEXPECTED"
-            print(f"      {f:34s} {str(before)[:28]!r} -> {str(after)[:28]!r}{flag}")
-    if not diffs:
-        print("  (none -- every record matches its backup except where noted above)")
+    expected = {INTENDED, "LastModifiedDate"}
+    clean, drifted = [], {}
+    for sfid, found in diffs.items():
+        if [f for f, _, _ in found if f not in expected]:
+            drifted[sfid] = found
+        else:
+            clean.append(sfid)
+
+    print(f"\n{len(clean)} record(s) changed in {INTENDED} only "
+          f"(plus LastModifiedDate, which Salesforce stamps itself).")
+
+    if drifted:
+        print(f"\n{len(drifted)} record(s) where something ELSE moved:")
+        for sfid, found in sorted(drifted.items(),
+                                  key=lambda kv: written[kv[0]].get("name", "")):
+            print(f"  {written[sfid].get('name', sfid)}")
+            for f, before, after in found:
+                flag = "" if f in expected else "   <-- UNEXPECTED"
+                print(f"      {f:32s} {str(before)[:30]!r} -> {str(after)[:30]!r}{flag}")
 
     print("\n" + "=" * 78)
-    if only_intended:
-        print(f"  Only {INTENDED} (and LastModifiedDate) moved. Nothing else on")
-        print("  Interview__c was touched -- not the link, not the status, not the date.")
+    if not drifted:
+        print(f"  Only {INTENDED} moved, on every record. Nothing else on")
+        print("  Interview__c was touched -- not the recording link, not the date, not")
+        print("  the support person. Posting a Velocity score writes no field back here.")
     else:
         print("  SOMETHING OTHER THAN THE INTENDED FIELD MOVED -- see the UNEXPECTED lines.")
+        print("  Each record's pre-PATCH state is in backups/<Interview>.json if you need")
+        print("  to put a value back.")
 
     # Score rows: created by the lane, not by us. Count them per interview.
     print("\nVelocity_Score_Result__c rows now attached (created by the lane, not by")
     print("these scripts) -- standard fields only, the integration user cannot read")
     print("the custom ones:")
-    q = ("SELECT Id, Name, CreatedDate FROM Velocity_Score_Result__c "
-         "WHERE CreatedDate >= 2026-12-18T23:00:00Z ORDER BY CreatedDate")
-    st, res = http(f"{inst}/services/data/{ver}/query?q={urllib.parse.quote(q)}",
-                   headers=H)
-    if st == 200:
-        print(f"  {len(res['records'])} row(s) since 23:00 UTC on 18 Dec")
+    rows, err = soql(inst, H, ver,
+                     "SELECT Id, Name, CreatedDate FROM Velocity_Score_Result__c "
+                     "WHERE CreatedDate >= 2026-12-18T23:00:00Z ORDER BY CreatedDate")
+    if err:
+        print(f"  query failed: {str(err)[:200]}")
     else:
-        print(f"  query failed ({st}): {str(res)[:200]}")
+        print(f"  {len(rows)} row(s) since 23:00 UTC on 18 Dec")
     print("=" * 78)
 
 
