@@ -50,21 +50,45 @@ def payload_for(prefix):
 
 
 def inner_status(raw):
-    """The lane's own status, not the invoke envelope. Returns (code, text)."""
+    """The lane's own answer, not the invoke envelope. Returns (outcome, code, text).
+
+    outcome is "posted", "refused" or "unknown".
+
+    The interview lane replies FLAT, with its own key names:
+        {"posted": true, "http_status": 200, "action": "created", "result_id": "..."}
+        {"refused": "PERSON_MISMATCH", "message": "...", "refused_key": "..."}
+    It does not use the API-Gateway-style {"statusCode": ..., "body": ...} shape, so
+    looking only for statusCode reports every success as a failure. The wrapped shape is
+    still handled in case another lane or a future version returns it.
+    """
     try:
         body = json.loads(raw)
     except Exception:
-        return None, raw[:300]
-    if isinstance(body, dict):
-        code = body.get("statusCode", body.get("status"))
-        inner = body.get("body")
-        if isinstance(inner, str):
-            try:
-                inner = json.loads(inner)
-            except Exception:
-                pass
-        return code, json.dumps(inner if inner is not None else body)[:300]
-    return None, str(body)[:300]
+        return "unknown", None, raw[:300]
+    if not isinstance(body, dict):
+        return "unknown", None, str(body)[:300]
+
+    if body.get("refused"):
+        return "refused", body.get("http_status"), json.dumps(body)[:400]
+    if "posted" in body or "http_status" in body:
+        code = body.get("http_status")
+        ok = bool(body.get("posted")) and code in (200, 201)
+        return ("posted" if ok else "unknown"), code, json.dumps(body)[:400]
+
+    # wrapped shape
+    code = body.get("statusCode", body.get("status"))
+    inner = body.get("body")
+    if isinstance(inner, str):
+        try:
+            inner = json.loads(inner)
+        except Exception:
+            pass
+    text = json.dumps(inner if inner is not None else body)[:400]
+    if code in (200, 201):
+        return "posted", code, text
+    if code is not None:
+        return "refused", code, text
+    return "unknown", None, text
 
 
 def main():
@@ -145,26 +169,50 @@ def main():
 
         raw = resp["Payload"].read().decode("utf-8", "replace")
         ferr = resp.get("FunctionError")
-        code, text = inner_status(raw)
-        ok = (code in (200, 201)) and not ferr
-        counts["ok" if ok else "not_ok"] += 1
-        print(f"            {'OK  ' if ok else 'FAIL'} status={code} {text[:180]}")
+        outcome, code, text = inner_status(raw)
+        if ferr:
+            outcome = "unknown"
+        counts[outcome] += 1
+        refused_as = ""
+        if outcome == "refused":
+            try:
+                refused_as = json.loads(text).get("refused") or ""
+            except Exception:
+                pass
+            counts[f"refused:{refused_as or 'unspecified'}"] += 1
+        label = {"posted": "POSTED ", "refused": "REFUSED", "unknown": "UNKNOWN"}[outcome]
+        print(f"            {label} {text[:190]}")
         if ferr:
             print(f"            FunctionError: {ferr}")
         out.append({"name": r["name"], "meeting": r["new"], "key": pl["key"],
+                    "outcome": outcome, "refused_as": refused_as,
                     "status": code, "response": text, "function_error": ferr})
 
     with open(RESULTS, "w", encoding="utf-8") as fh:
         json.dump(out, fh, indent=2)
 
     print("\n" + "=" * 76)
-    for k, v in counts.most_common():
-        print(f"  {v:4d}  {k}")
+    for k in ("posted", "refused", "unknown", "invoke_failed"):
+        if counts.get(k):
+            print(f"  {counts[k]:4d}  {k}")
+    for k, v in sorted(counts.items()):
+        if k.startswith("refused:"):
+            print(f"        {v:3d}  {k.split(':', 1)[1]}")
     print(f"\n  results: {RESULTS}")
-    if counts["not_ok"]:
-        print("\n  A non-200 here is the lane refusing, not the id being wrong. Check the")
-        print("  response text: MEETING_MISMATCH means Salesforce still disagrees with the")
-        print("  recording, anything else is a lane-side problem.")
+    if counts.get("refused"):
+        print("\n  A refusal is the lane declining, NOT this fix failing -- the meeting id is")
+        print("  correct and the recording was found. What each reason means:")
+        print("    MEETING_MISMATCH  Salesforce still disagrees with the recording (the only")
+        print("                      reason that would point back at the id fix)")
+        print("    NO_SF_ID          the S3 export carries no interview.sf_record_id, and the")
+        print("                      lane's lookup-by-meeting-id fallback is off in prod")
+        print("                      (SF_INTERVIEW_MEETING_FIELD unset: Read on Interview__c")
+        print("                      was never granted to the integration user)")
+        print("    PERSON_MISMATCH   no Interview Support Person on the Salesforce record, so")
+        print("                      there is nobody to attribute the score to")
+        print("    NO_PARAMETERS     the score file is empty -- needs re-analysis")
+        print("  Each refusal is filed under velocity/interviews/refused/<date>/ in")
+        print("  velocity-portal-preprod and is never retried automatically.")
     print("=" * 76)
 
 
